@@ -64,19 +64,36 @@ points are farther apart than the RBW, when a channel leaves the span, when the 
 the OBW, or when a harmonic is less than 10 dB above the noise (shown with `<`).
 
 ## Protocol notes
-- Single sweeps: `:INITiate:CONTinuous OFF`, then for each trace `:INITiate:IMMediate`, `*OPC?`,
+- Single sweeps: `:INITiate:CONTinuous OFF`, then for each trace `:INITiate:IMMediate`, `*OPC?`
+  polled until it answers 1 (on the DSA800 it does not wait: 0 while sweeping), then
   `:TRACe:DATA? TRACE1` (ASCII, `#9nnnnnnnnn` header + comma-separated dBm values).
+  A setting changed during a long sweep is applied at once (the sweep restarts).
+- If the firmware sends fewer points than the Points setting (the Programming Guide says
+  "up to 601 points"), the panel uses what it gets and says so.
 - Sent to the DSA: start/stop (or zero span + centre), points, RBW/VBW (auto or value), detector,
   attenuation (auto or value), preamp, reference level, scale, sweep time, TG output and level.
   Read back after each change: start, stop, RBW, VBW, attenuation, sweep time, detector, points.
 - In the app: ref offset, trace modes (max/min hold, power average, view), markers, peak table,
   waterfall, measurements.
+- TG (DSA815-TG...): output on/off and level -40..0 dBm. A TG unit is recognised by its answer to
+  `:SOURce:POWer:LEVel:IMMediate:AMPLitude?` (a unit without TG answers `N/A`).
+- Disconnecting restores continuous sweeping and, with NI-VISA / Keysight VISA, gives the keys
+  back (go to local); otherwise press Esc on the DSA.
 
 ## Tests
-`python tests/test_meas.py` (measurement maths against known answers),
-`python tests/test_scpi_sim.py` (SCPI parser, every command the panel sends, the real worker thread),
-`python tests/test_panel_offscreen.py` (the real panel, offscreen: every softkey of every menu,
-each measurement checked against the simulated signals, screenshots in the temp folder).
+`run_tests.bat` runs them all (or one by one):
+- `python tests/test_meas.py`: measurement maths against known answers
+- `python tests/test_scpi_sim.py`: SCPI parser, every command the panel sends, the worker thread
+- `python tests/test_visa_lan.py`: the real network path (pyvisa, pyvisa-py, VXI-11 portmapper,
+  links, chunked reads, binary blocks, timeouts, long sweeps, TG detection) against
+  `tests/vxi11_server.py`, a VXI-11 instrument around the simulator
+- `python tests/test_panel_offscreen.py [--lan]`: the real panel, offscreen: every softkey of every
+  menu, each measurement checked against the simulated signals, long sweeps, 601-point firmware,
+  screenshots in the temp folder; `--lan` does it all through the network path, plus typing the
+  address + Enter and reconnecting at the next start
+
+`python tests/vxi11_server.py` alone is a fake DSA815 on the network: start it, then connect the
+panel to `127.0.0.1` to try the LAN connection without the analyzer.
 
 The simulator has: 100 MHz at -20 dBm with harmonics (-35, -45, -52, -60, -66 dBc), FM stations,
 two tones at 433.90 / 434.00 MHz (-25 dBm) with IM3 at -85 dBm (TOI +5 dBm), a 7.6 MHz DVB-T
@@ -103,5 +120,7 @@ C/N, Distorsion harmonique, TOI) : les calculs sont faits sur le PC à partir de
 - Pendant la connexion le DSA est verrouillé (mode remote) : touche **Esc** du DSA pour reprendre la main.
 - Choisir une mesure dans **Meas** ouvre son **Meas Setup** ; les canaux sont dessinés sur la trace
   et les résultats s'affichent dessous (Storage -> Save Meas CSV pour les enregistrer).
+- Pour essayer la connexion réseau sans l'appareil : `python tests/vxi11_server.py` (un faux DSA815
+  sur le réseau), puis `127.0.0.1` dans la case *Instrument*. `run_tests.bat` lance tous les tests.
 - La capture de l'écran du DSA (Capture -> Device Screen) utilise une commande non documentée :
   elle peut ne pas marcher selon le firmware. Le générateur suivant (TG) n'a pas été essayé sur un vrai appareil.

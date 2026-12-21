@@ -76,7 +76,9 @@ def parse_ieee_block(raw):
 def resource_from_text(text):
     """'192.168.1.50' -> 'TCPIP0::192.168.1.50::INSTR'; VISA strings pass through."""
     t = text.strip().split()[0] if text.strip() else ""
-    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", t):
+    if "::" in t or t == SIM_PORT:
+        return t
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*", t):      # IP address or host name
         return "TCPIP0::%s::INSTR" % t
     return t
 
@@ -170,10 +172,38 @@ class ScpiTransport:
         return self.inst.query(cmd).strip()
 
     def read_raw_block(self, cmd):
-        """Query that returns an IEEE 488.2 binary block (e.g. a screen image)."""
-        return self.inst.query_binary_values(cmd, datatype="B", container=bytes)
+        """Query that returns an IEEE 488.2 binary block (e.g. a screen image): '#', n digits,
+        the length, the bytes, then maybe a newline (read with a short timeout, so a device that
+        sends none does not block and one that does leaves nothing behind for the next query)."""
+        self.inst.write(cmd)
+        # binary data is full of 0x0A: with the "\n" termination on, the device would end each
+        # read at every one of them (VXI-11 / USBTMC TermChar), i.e. thousands of tiny reads
+        term = self.inst.read_termination
+        self.inst.read_termination = None
+        try:
+            head = self.inst.read_bytes(2)
+            if head[:1] != b"#" or not head[1:2].isdigit() or head[1:2] == b"0":
+                raise ValueError("not an IEEE block: %r" % head)
+            n = int(self.inst.read_bytes(int(head[1:2])))
+            data = self.inst.read_bytes(n)
+            old = self.inst.timeout
+            try:
+                self.inst.timeout = 300
+                self.inst.read_bytes(1)
+            except Exception:
+                pass
+            finally:
+                self.inst.timeout = old
+        finally:
+            self.inst.read_termination = term
+        return bytes(data)
 
     def close(self):
+        try:
+            # give the front panel back (go to local) where the VISA library can (NI-VISA...)
+            self.inst.control_ren(pyvisa.constants.RENLineOperation.address_gtl)
+        except Exception:
+            pass
         try:
             self.inst.close()
         except Exception:
@@ -223,6 +253,8 @@ class SimInstrument:
         self.rng = np.random.default_rng(1)
         self.t0 = time.monotonic()
         self.last_trace = None
+        self.pending = None             # trace of the single sweep in progress
+        self.busy_until = 0.0
         self.sweeps = 0
         self.preset()
 
@@ -249,7 +281,7 @@ class SimInstrument:
                 s["swt"] = max(0.01, 2.5 * span / s["rbw"] ** 2 * max(1.0, s["rbw"] / s["vbw"]))
             else:
                 s["swt"] = 0.01
-            s["swt"] = min(s["swt"], 1500.0)
+            s["swt"] = min(s["swt"], 7500.0)
 
     def close(self):
         pass
@@ -349,9 +381,10 @@ class SimInstrument:
                 # the TG variant answers with the plain model name; :SYSTem:OPTions? tells the TG
                 return "Rigol Technologies,%s,DSA8A000000001,00.01.19.00.02" % self.model.replace("-TG", "")
             if key == "*OPC":
+                # like the DSA800 (Programming Guide): *OPC? does not wait, it answers 0 while
+                # the sweep started by :INITiate is running and 1 once it is finished
                 if query:
-                    self._sweep_delay()
-                    return "1"
+                    return "1" if self._sweep_done() else "0"
                 return None
             if key == "*RST":
                 self.preset()
@@ -489,7 +522,7 @@ class SimInstrument:
             if key == "SWE:TIME":
                 if query:
                     return "%.6E" % s["swt"]
-                s["swt"] = max(20e-6, min(1500.0, self._num(arg)))
+                s["swt"] = max(20e-6, min(7500.0, self._num(arg)))
                 s["swt_auto"] = False
                 return None
             if key == "SWE:TIME:AUTO":
@@ -504,8 +537,10 @@ class SimInstrument:
                 s["cont"] = self._bool(arg)
                 return None
             if key == "INIT":
+                # ignored in continuous sweep (Programming Guide); the new trace is ready after swt
                 if not s["cont"]:
-                    self.last_trace = self._compute_trace()
+                    self.pending = self._compute_trace()
+                    self.busy_until = time.monotonic() + self.SWT_SLEEP * (min(s["swt"], self.SWT_CAP) + 0.003)
                 return None
 
             # trace
@@ -530,25 +565,31 @@ class SimInstrument:
                 tr = (arg.strip().upper() or "TRACE1")
                 if tr not in ("TRACE1", "TRACE2", "TRACE3", "TRACE4"):
                     raise ValueError(arg)
+                self._sweep_done()
                 if s["cont"] or self.last_trace is None:
                     self.last_trace = self._compute_trace()
-                data = ", ".join("%.6e" % v for v in self.last_trace)
+                tr = self.last_trace            # while a single sweep runs: still the previous trace
+                if self.TRACE_MAX and len(tr) > self.TRACE_MAX:
+                    # some firmware sends at most 601 points ("Up to 601 points can be sent")
+                    idx = np.linspace(0, len(tr), self.TRACE_MAX + 1).astype(int)
+                    tr = np.array([tr[a:b].max() for a, b in zip(idx[:-1], idx[1:])])
+                data = ", ".join("%.6e" % v for v in tr)
                 return "#9%09d%s" % (len(data), data)
 
             # tracking generator
+            if key in ("OUTP", "SOUR:POW") and not MODELS[self.model]["tg"]:
+                if query:
+                    return "N/A"                # "a query returns N/A if the option isn't installed"
+                raise KeyError(key)
             if key == "OUTP":
-                if not MODELS[self.model]["tg"]:
-                    raise KeyError(key)
                 if query:
                     return "1" if s["tg"] else "0"
                 s["tg"] = self._bool(arg)
                 return None
             if key == "SOUR:POW":
-                if not MODELS[self.model]["tg"]:
-                    raise KeyError(key)
                 if query:
-                    return "%.6E" % s["tg_level"]
-                s["tg_level"] = max(-20.0, min(0.0, self._num(arg)))
+                    return "%d" % s["tg_level"]
+                s["tg_level"] = int(round(max(-40.0, min(0.0, self._num(arg)))))    # -40..0 dBm, integer
                 return None
         except (ValueError, IndexError):
             self._err(-224, "Illegal parameter value")
@@ -563,8 +604,8 @@ class SimInstrument:
         if not cmd.upper().startswith(":PRIV"):
             raise RuntimeError("unsupported")
         w, h = 800, 480
-        img = np.zeros((h, w, 3), dtype=np.uint8)
-        img[:, :] = (16, 16, 16)
+        img = np.full((h, w, 3), 10, dtype=np.uint8)     # 10 = 0x0A: a real image is full of them
+        img[:, :] = (10, 16, 16)                          # 0x0A bytes, as in a real image
         img[::48, :] = (70, 70, 70)
         img[:, ::80] = (70, 70, 70)
         tr = self.last_trace if self.last_trace is not None else self._compute_trace()
@@ -575,10 +616,14 @@ class SimInstrument:
 
     # ---------------------------------------------------------------- physics
     SWT_SLEEP = 1.0     # fraction of the (capped) sweep time really waited; tests set 0
+    SWT_CAP = 0.15      # a simulated sweep lasts at most this long (s)
+    TRACE_MAX = None    # set to 601 to send at most 601 points per trace
 
-    def _sweep_delay(self):
-        if self.SWT_SLEEP:
-            time.sleep(self.SWT_SLEEP * (min(self.s["swt"], 0.15) + 0.003))
+    def _sweep_done(self):
+        """True when no single sweep is running; a finished one becomes the current trace."""
+        if self.pending is not None and time.monotonic() >= self.busy_until:
+            self.last_trace, self.pending = self.pending, None
+        return self.pending is None
 
     def _psd_rects(self):
         """(f_lo, f_hi, density mW/Hz) for the wideband signals."""
@@ -800,6 +845,42 @@ class DeviceWorker(QThread):
         self.dirty = True
         return self.applied
 
+    @staticmethod
+    def _has_tg(tr):
+        try:
+            float(tr.query(":SOURce:POWer:LEVel:IMMediate:AMPLitude?"))
+            return True
+        except Exception:
+            pass
+        try:
+            tr.query(":SYSTem:ERRor?")          # clear a possible error of the query above
+        except Exception:
+            pass
+        return False
+
+    def _wait_sweep(self, tr, asked, t0):
+        """Wait for the end of the sweep started by :INITiate:IMMediate.
+        On the DSA800 *OPC? does not block: it answers 0 while the sweep runs, 1 when done.
+        Returns False when waiting is pointless (new setting, hold, stop): the sweep is
+        restarted by the next :INITiate anyway."""
+        swt = float(self.actual.get("swt") or 0.1)
+        deadline = t0 + 1.5 * swt + 10.0
+        poll = min(0.05, max(0.005, swt / 20.0))
+        while True:
+            if tr.query("*OPC?").strip().startswith("1"):
+                return True
+            now = time.perf_counter()
+            if self._stop:
+                return False
+            if now - t0 > 0.2:
+                with self.lock:
+                    changed = self.sweep != asked
+                if changed or not self.q.empty() or not (self.running or self.single):
+                    return False
+            if now > deadline:
+                raise TimeoutError("sweep not finished after %.1f s (sweep time %.3g s)" % (now - t0, swt))
+            time.sleep(poll)
+
     def _readback(self, tr):
         out = {}
         for key, cmd, conv in READBACK:
@@ -811,7 +892,7 @@ class DeviceWorker(QThread):
         self.actual = out
         out = dict(out, asked=self.applied)       # which requested sweep these values belong to
         swt = out.get("swt", 1.0)
-        tr.set_timeout(5000 + 3000 * min(swt, 600))
+        tr.set_timeout(5000 + 1000 * min(swt, 60))   # *OPC? is polled, so no query waits a whole sweep
         self.dirty = False
         self.settings.emit(dict(out))
 
@@ -829,13 +910,10 @@ class DeviceWorker(QThread):
                 self.model = self.model_pref
             elif model in MODELS:
                 self.model = model
-                # a "-TG" unit may answer *IDN? with the plain model name: ask for the options
-                if model + "-TG" in MODELS and not model.endswith("-TG"):
-                    try:
-                        if "TG" in tr.query(":SYSTem:OPTions?").upper():
-                            self.model = model + "-TG"
-                    except Exception:
-                        pass
+                # a "-TG" unit may answer *IDN? with the plain model name: ask the generator its
+                # level; without TG the query answers "N/A" (Programming Guide)
+                if model + "-TG" in MODELS and not model.endswith("-TG") and self._has_tg(tr):
+                    self.model = model + "-TG"
             else:
                 self.model = "DSA815"
             for c in ("*CLS", ":FORMat:TRACe:DATA ASCii", ":UNIT:POWer DBM", ":TRACe1:MODE WRITe",
@@ -886,8 +964,11 @@ class DeviceWorker(QThread):
                     t0 = time.perf_counter()
                     try:
                         tr.write(":INITiate:IMMediate")
-                        tr.query("*OPC?")
+                        if not self._wait_sweep(tr, asked, t0):
+                            continue
                         vals = parse_block_values(tr.query(":TRACe:DATA? TRACE1"))
+                        if len(vals) < 2:
+                            raise ValueError("empty trace")
                         errors = 0
                     except Exception as ex:
                         errors += 1

@@ -5,7 +5,9 @@ plus the hard keys, Preset, Auto, Run/Hold; every SCPI command reaching the simu
 accepted (:SYSTem:ERRor? stays empty). Then each Meas is run and its result checked against the
 simulated signals, with a screenshot per measurement.
 
-usage: python tests/test_panel_offscreen.py [screenshot folder]
+usage: python tests/test_panel_offscreen.py [--lan] [screenshot folder]
+  --lan: through the real network path (pyvisa-py, VXI-11) to tests/vxi11_server.py instead of
+         the in-process simulator; also checks typing the IP + Enter and the remembered address
 """
 import argparse
 import os
@@ -18,9 +20,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-SHOTS = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tempfile.gettempdir(), "dsa815_shots")
+sys.path.insert(0, HERE)
+LAN = "--lan" in sys.argv
+_pos = [a for a in sys.argv[1:] if not a.startswith("--")]
+SHOTS = _pos[0] if _pos else os.path.join(tempfile.gettempdir(), "dsa815_shots" + ("_lan" if LAN else ""))
 os.makedirs(SHOTS, exist_ok=True)
 
+from PyQt6.QtCore import QSettings  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox, QDialog  # noqa: E402
 
 import dsa_device as dd  # noqa: E402
@@ -82,10 +88,26 @@ class Spy(orig):
 
 
 dd.SimTransport = Spy
+# the remembered instrument goes to a throw-away settings file
+SETTINGS = os.path.join(tempfile.mkdtemp(), "dsa815_panel.ini")
+dp.FrontPanel._settings = lambda self: QSettings(SETTINGS, QSettings.Format.IniFormat)
+if LAN:
+    import vxi11_server as vs
+    srv = vs.VXI11Server("DSA815")
+    made.append(srv)                     # same .log / .errors as the Spy
+    PILL = "Remote"
+    print("LAN mode:", srv.resource)
+else:
+    PILL = "SIM"
 
-app = QApplication(sys.argv)
+
+def sim_of(t):
+    return t.inst.sim if LAN else t.inst
+
+
+app = QApplication([sys.argv[0]])
 app.setStyleSheet(dp.QSS)
-args = argparse.Namespace(sim=True, resource=None, model="auto", screenshot=None)
+args = argparse.Namespace(sim=not LAN, resource=srv.resource if LAN else None, model="auto", screenshot=None)
 w = dp.FrontPanel(args)
 w.resize(1600, 900)
 w.show()
@@ -107,7 +129,7 @@ def sweeps(n=2, timeout=8.0):
 
 
 check("connects to the simulator", pump(lambda: w.worker is not None and w.trace is not None, 10))
-check("model and pill", w.model == "DSA815" and w.pill.text() == "SIM", "%s %s" % (w.model, w.pill.text()))
+check("model and pill", w.model == "DSA815" and w.pill.text() == PILL, "%s %s" % (w.model, w.pill.text()))
 check("brand strip", w.model_lbl.text() == "DSA815" and "1.5 GHz" in w.range_lbl.text(), w.range_lbl.text())
 check("full span sweep", abs(w.freqs[0]) < 1 and abs(w.freqs[-1] - 1.5e9) < 1 and len(w.trace) == 601)
 check("readback shown", "rbw" in w.act and "Auto" in w.ref_lbl.text(), w.ref_lbl.text())
@@ -293,10 +315,53 @@ check("leave zero span", sweeps(2) and not w.zero_span and w.freqs[-1] > 1e6 and
 w.toggle_connect()
 check("disconnect", pump(lambda: w.worker is None, 5) and spy.log[-1] == ":INITiate:CONTinuous ON")
 w.toggle_connect()
-check("reconnect", pump(lambda: w.worker is not None and w.pill.text() == "SIM", 10) and sweeps(2))
+check("reconnect", pump(lambda: w.worker is not None and w.pill.text() == PILL, 10) and sweeps(2))
+
+# firmware that sends at most 601 points: the display must keep running at 3001 points
+spy = made[-1]
+sim_of(spy).TRACE_MAX = 601
+w.set_points(3001)
+check("3001 points asked, 601 sent: sweeps continue", sweeps(3) and len(w.trace) == 601 and w.points == 3001
+      and "601 points" in w.msg.text(), w.msg.text())
+sim_of(spy).TRACE_MAX = None
+w.set_points(601)
+sweeps(2)
+
+# a long sweep (0.6 s): the trace comes after the end of it, the knob is not stuck behind it
+sim_of(spy).SWT_CAP = 2.0
+w.set_swt(0.6)
+sweeps(1, 10)                                  # the sweep running before the change
+c = w.sweep_count
+t0 = time.time()
+pump(lambda: w.sweep_count >= c + 2, 10)
+check("0.6 s sweeps", w.sweep_count >= c + 2 and time.time() - t0 > 1.15, "%.2f s for 2 sweeps" % (time.time() - t0))
+t0 = time.time()
+w.set_center(200e6)
+check("a change during a long sweep shows at once", pump(lambda: w.trace is not None and abs(w.center() - 200e6) < 1
+                                                         and w.sweep_count > c + 2, 3) and time.time() - t0 < 1.5,
+      "%.2f s" % (time.time() - t0))
+w.set_swt_auto(True)
+sim_of(spy).SWT_CAP = 0.15
+sweeps(2)
 w.grab().save(os.path.join(SHOTS, "panel_fullspan.png"))
+if LAN:
+    w.toggle_connect()
+    pump(lambda: w.worker is None, 5)
+    host = srv.resource.split("::")[1]
+    w.port_combo.setEditText(host)            # typed by the user, then Enter
+    w.port_combo.lineEdit().returnPressed.emit()
+    check("typed address + Enter connects", pump(lambda: w.worker is not None and w.pill.text() == PILL, 10)
+          and w.worker.resource == dd.resource_from_text(host) and sweeps(2), w.worker.resource if w.worker else "")
 w.close()
 pump(timeout=0.5)
+if LAN:
+    check("the address is remembered", QSettings(SETTINGS, QSettings.Format.IniFormat).value("resource") == srv.resource)
+    w2 = dp.FrontPanel(argparse.Namespace(sim=False, resource=None, model="auto", screenshot=None))
+    w2.show()
+    check("next start connects to it by itself", pump(lambda: w2.worker is not None and w2.trace is not None, 15))
+    w2.close()
+    pump(timeout=0.5)
+    srv.close()
 check("no SCPI error during the whole run", not any(s.errors for s in made), "; ".join(e for s in made for e in s.errors))
 check("no Python exception", not exceptions, "\n".join(exceptions)[-1500:])
 print("screenshots in", SHOTS)

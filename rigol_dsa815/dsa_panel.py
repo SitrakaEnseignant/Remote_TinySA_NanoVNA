@@ -370,8 +370,10 @@ class FrontPanel(QMainWindow):
         col.addWidget(l)
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)            # an IP or a VISA string can be typed
+        self.port_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.port_combo.setMinimumWidth(260)
         self.port_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.port_combo.lineEdit().returnPressed.connect(self.connect_device)   # Enter = connect
         col.addWidget(self.port_combo)
         bot.addLayout(col)
         rb = PanelButton("⟳", "key", w=40)
@@ -1395,7 +1397,7 @@ class FrontPanel(QMainWindow):
         return seq[max(0, min(len(seq) - 1, i + n))]
 
     def set_div(self, v):
-        self.div = max(0.5, min(v, 20))
+        self.div = max(0.1, min(v, 20))
         self.send(":DISPlay:WINdow:TRACe:Y:SCALe:PDIVision %g" % self.div)
         self.update_axes()
 
@@ -1472,7 +1474,7 @@ class FrontPanel(QMainWindow):
         return float(self.swt if self.swt is not None else self.act.get("swt", 0.1))
 
     def set_swt(self, v):
-        self.swt = max(20e-6, min(v, 1500.0))
+        self.swt = max(20e-6, min(v, 7500.0))
         self.send(":SENSe:SWEep:TIME %g" % self.swt)
         self.update_info()
 
@@ -1545,14 +1547,14 @@ class FrontPanel(QMainWindow):
             return
         self.tg_on = bool(on)
         if on:
-            self.send(":SOURce:POWer:LEVel:IMMediate:AMPLitude %g" % self.tg_level)
+            self.send(":SOURce:POWer:LEVel:IMMediate:AMPLitude %d" % self.tg_level)
         self.send(":OUTPut:STATe %s" % ("ON" if on else "OFF"))
         self.update_info()
 
     def set_tg_level(self, v):
-        self.tg_level = max(-20.0, min(v, 0.0))
+        self.tg_level = float(round(max(-40.0, min(v, 0.0))))      # -40..0 dBm, 1 dB steps
         if self.tg_on:
-            self.send(":SOURce:POWer:LEVel:IMMediate:AMPLitude %g" % self.tg_level)
+            self.send(":SOURce:POWer:LEVel:IMMediate:AMPLitude %d" % self.tg_level)
 
     # Meas ----------------------------------------------------------------
     def select_meas(self, key):
@@ -1932,7 +1934,8 @@ class FrontPanel(QMainWindow):
             return
         text = self.port_combo.currentText().strip()
         i = self.port_combo.findText(text)
-        res = self.port_combo.itemData(i) if i >= 0 else resource_from_text(text)
+        res = (self.port_combo.itemData(i) if i >= 0 else None) or resource_from_text(text)
+        self.setFocus()                  # the keyboard goes back to the keypad / knob
         if not res:
             self.flash("Type the analyzer's IP address or VISA resource first")
             self.power.setChecked(False)
@@ -1982,14 +1985,17 @@ class FrontPanel(QMainWindow):
             self.worker.set_sweep(*self.sweep_tuple())
             self.worker.resend_sweep()            # the frequency range and points too
 
+    def _settings(self):
+        return QSettings("Remote_TinySA_NanoVNA", "DSA815_Panel")
+
     def last_resource(self):
-        return str(QSettings("Remote_TinySA_NanoVNA", "DSA815_Panel").value("resource", "") or "")
+        return str(self._settings().value("resource", "") or "")
 
     def on_connected(self, model, idn):
         if self.sender() is not self.worker:
             return
         if self.worker.resource != SIM_PORT:
-            QSettings("Remote_TinySA_NanoVNA", "DSA815_Panel").setValue("resource", self.worker.resource)
+            self._settings().setValue("resource", self.worker.resource)
         self.model = model
         self.apply_model()
         sim = self.worker and self.worker.resource == SIM_PORT
@@ -2239,12 +2245,12 @@ class FrontPanel(QMainWindow):
         want = self.sweep_tuple()
         if any(abs(a - b) > 1 for a, b in zip(asked[:2], want[:2])):
             return  # stale sweep from before a settings change
-        if len(vals) != self.points:
-            if asked[2] == self.points:           # the analyzer ignores the points setting
-                self.points = len(vals)
-                self.flash("The analyzer returns %d points" % self.points)
-            else:
-                return
+        if asked[2] != self.points:
+            return  # stale sweep from before a points change
+        if len(vals) != self.points and getattr(self, "_npts_warned", None) != (self.points, len(vals)):
+            # e.g. a firmware that sends at most 601 points whatever the Points setting
+            self._npts_warned = (self.points, len(vals))
+            self.flash("The analyzer sends %d points per trace (Points = %d)" % (len(vals), self.points), 6000)
         d = vals + self.ref_offset
         self.freqs = freqs
         self.freqs_is_time = asked[0] == asked[1]
